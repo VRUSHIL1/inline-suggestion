@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Inline Notebook — Cursor-aware Inline Suggestions</title>
+
+  <style>
+    :root{
+      --bg: #f7fafc;
+      --card: #fff;
+      --muted: #6b7280;
+      --text: #111827;
+      --ghost-opacity: 0.35;
+      --font-size: 16px;
+      --line-height: 1.45;
+      --pad: 14px;
+      --radius: 10px;
+    }
+
+    html,body{height:100%}
+    body{
+      margin:0;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial;
+      background:var(--bg);
+      color:var(--text);
+      padding:28px;
+    }
+
+    .container{
+      max-width: 900px;
+      margin: 0 auto;
+    }
+
+    .card{
+      background:var(--card);
+      padding:18px;
+      border-radius:12px;
+      box-shadow: 0 6px 20px rgba(10,20,30,0.06);
+    }
+
+    header{
+      display:flex;
+      justify-content:space-between;
+      align-items:center;
+      gap:12px;
+      margin-bottom:8px;
+    }
+
+    header h1{ margin:0; font-size:24px; letter-spacing:-0.5px; }
+    header .hint{ font-size:13px; color:var(--muted); }
+
+    /* Editor area */
+    .editor-wrap{
+      position:relative;
+      border-radius: var(--radius);
+      border:1px solid rgba(15, 23, 42, 0.06);
+      background: transparent;
+      overflow:hidden;
+    }
+
+    /* Ghost (shows typed text + suggestion) */
+    pre.ghost{
+      margin:0;
+      padding: var(--pad);
+      min-height: 160px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-family: "Courier New", Consolas, Monaco, "Liberation Mono", monospace;
+      font-size: var(--font-size);
+      line-height: var(--line-height);
+      color: #000;
+      pointer-events: none;      /* clicks go to textarea */
+      user-select: none;
+      box-sizing: border-box;
+      overflow: auto; /* allow ghost to scroll and sync with textarea */
+      padding-bottom: 40px !important;
+    }
+
+    pre.ghost .before { color: #000; opacity: 1; }
+    pre.ghost .suggest { color: #000; opacity: var(--ghost-opacity); }
+    pre.ghost .after { color: #000; opacity: 0.9; }
+
+    /* The actual textarea sits on top and is visually transparent so the ghost shows through */
+    textarea.input {
+      position:absolute;
+      inset:0;
+      width:100%;
+      height:100%;
+      padding: var(--pad);
+      border: none;
+      outline: none;
+      resize: none;
+      background: transparent;
+      font-family: "Courier New", Consolas, Monaco, "Liberation Mono", monospace;
+      font-size: var(--font-size);
+      line-height: var(--line-height);
+      color: #000;
+      caret-color: #111827;
+      -webkit-font-smoothing: antialiased;
+      box-sizing: border-box;
+      min-height:160px;
+      overflow: auto;
+      padding-bottom: 40px !important;
+    }
+
+    /* small meta row */
+    .meta{
+      margin-top:12px;
+      display:flex;
+      gap:12px;
+      align-items:center;
+      font-size:13px;
+      color:var(--muted);
+    }
+
+    kbd{
+      background:#fff;
+      border:1px solid #e6e9ef;
+      padding:4px 8px;
+      border-radius:6px;
+      box-shadow: 0 1px 0 rgba(0,0,0,0.02) inset;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, "Roboto Mono", monospace;
+      font-size:12px;
+    }
+
+    /* small responsive */
+    @media (max-width:640px){
+      .card{ padding:12px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="card">
+      <header>
+        <h1>Inline Notebook</h1>
+        <div class="hint">Press <kbd>Tab</kbd> to accept suggestion</div>
+      </header>
+
+      <div class="editor-wrap" id="editorWrap" style="min-height:160px;">
+        <!-- Ghost layer (shows typed text split at cursor + faded suggestion + after) -->
+        <pre class="ghost" id="ghost">
+          <span class="before"></span><span class="suggest"></span><span class="after"></span>
+        </pre>
+
+        <!-- Actual input -->
+        <textarea id="ta" class="input" placeholder="Start typing..."></textarea>
+      </div>
+
+      <div class="meta">
+        <div id="status">idle</div>
+        <div id="preview" style="font-family:monospace; opacity:0.8;"></div>
+      </div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const ta = document.getElementById('ta');
+  const ghost = document.getElementById('ghost');
+  const beforeSpan = ghost.querySelector('.before');
+  const suggestSpan = ghost.querySelector('.suggest');
+  const afterSpan = ghost.querySelector('.after');
+  const statusEl = document.getElementById('status');
+  const preview = document.getElementById('preview');
+
+  let suggestion = "";           // current suggestion string (from server)
+  let controller = null;         // AbortController for streaming fetch
+  let lastRequestId = 0;         // avoid races
+  let debounceTimer = null;
+  let requestCursor = null;      // caret position captured at time of request
+
+  // Utility: clean incoming suggestion chunk
+  function cleanChunk(s){
+    if(!s) return "";
+    s = s.replace(/^\n+/, "");   // remove leading newlines
+    s = s.replace(/\s+$/, "");   // trim trailing whitespace
+    if (s.startsWith("```")) {
+      const idx = s.indexOf("\n");
+      if (idx !== -1) s = s.slice(idx+1);
+    }
+    return s;
+  }
+
+  // Keep ghost & textarea in sync: before/cursor/after + scroll/height
+  function updateGhost(){
+    // If we have a requestCursor (suggestion was generated for that cursor),
+    // show before/suggest/after split relative to that cursor position.
+    const curPos = (typeof requestCursor === 'number') ? requestCursor : ta.selectionStart;
+    const before = ta.value.slice(0, curPos);
+    const after = ta.value.slice(curPos);
+
+    beforeSpan.textContent = before || "";
+    suggestSpan.textContent = suggestion || "";
+    afterSpan.textContent = after || "";
+
+    syncGhostToTextarea();
+  }
+
+  function syncGhostToTextarea() {
+    // match scroll positions
+    ghost.scrollTop = ta.scrollTop;
+    ghost.scrollLeft = ta.scrollLeft;
+    // ensure ghost height equals textarea content height so lines line up
+    const h = Math.max(ta.scrollHeight, 160);
+    // set explicit height to avoid sub-pixel drift
+    ta.style.height = ta.style.height || ta.scrollHeight + 'px';
+    ghost.style.height = ta.style.height;
+    const wrap = document.getElementById('editorWrap');
+    if (wrap) wrap.style.minHeight = ta.style.height;
+  }
+
+  // Cancel current stream if running
+  function cancelStream(){
+    if (controller) {
+      try { controller.abort(); } catch(e) {}
+      controller = null;
+    }
+  }
+
+  // Debounced request
+  function scheduleRequest(){
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      requestSuggestion(ta.value);
+    }, 150);
+  }
+
+  // If user moves caret manually after a request started, we drop the pending suggestion
+  document.addEventListener('selectionchange', () => {
+    if (document.activeElement !== ta) return;
+    if (requestCursor !== null && ta.selectionStart !== requestCursor) {
+      // user moved caret — discard current suggestion and cancel stream
+      suggestion = "";
+      requestCursor = null;
+      cancelStream();
+      updateGhost();
+      statusEl.textContent = 'typing...';
+    }
+  });
+
+  // On input: clear previous suggestion, schedule new
+  ta.addEventListener('input', () => {
+    suggestion = "";
+    // if user types, we also clear stored requestCursor so new suggestions are accurate
+    requestCursor = null;
+    updateGhost();
+    preview.textContent = "";
+    statusEl.textContent = 'typing...';
+    scheduleRequest();
+
+    // auto-resize textarea to fit content
+    ta.style.height = 'auto';
+    ta.style.height = (ta.scrollHeight) + 'px';
+    syncGhostToTextarea();
+  });
+
+  // Keep ghost synced while user scrolls textarea
+  ta.addEventListener('scroll', () => {
+    syncGhostToTextarea();
+  });
+
+  // Recompute sizes on resize
+  window.addEventListener('resize', () => {
+    ta.style.height = 'auto';
+    ta.style.height = (ta.scrollHeight) + 'px';
+    syncGhostToTextarea();
+  });
+
+  // Accept suggestion: prefer the requestCursor (position at suggestion time);
+  // otherwise use current caret.
+  function insertSuggestionAtCaret(){
+    const pos = (typeof requestCursor === 'number') ? requestCursor : ta.selectionStart;
+    const before = ta.value.slice(0, pos);
+    const after = ta.value.slice(pos);
+    ta.value = before + suggestion + after;
+
+    // place caret after inserted suggestion
+    const newPos = before.length + suggestion.length;
+    ta.selectionStart = ta.selectionEnd = newPos;
+
+    // reset
+    requestCursor = null;
+    suggestion = "";
+    updateGhost();
+    preview.textContent = "";
+    scheduleRequest(); // request next suggestion for the new cursor spot
+
+    // resize + sync
+    ta.style.height = 'auto';
+    ta.style.height = (ta.scrollHeight) + 'px';
+    syncGhostToTextarea();
+  }
+
+  // Keyboard: Tab or ArrowRight (when at end) accept suggestion
+  ta.addEventListener('keydown', (e) => {
+    if (e.key === 'Tab') {
+      if (suggestion && suggestion.length > 0) {
+        e.preventDefault();
+        insertSuggestionAtCaret();
+      }
+    } else if (e.key === 'ArrowRight') {
+      // If caret at end of text and suggestion exists, accept
+      if (ta.selectionStart === ta.selectionEnd && ta.selectionStart === ta.value.length && suggestion) {
+        e.preventDefault();
+        insertSuggestionAtCaret();
+      }
+    }
+  });
+
+  // Main streaming request: POST /suggest with { text, cursor }
+  async function requestSuggestion(text){
+    cancelStream();
+
+    if (!text || !text.trim()) {
+      suggestion = "";
+      requestCursor = null;
+      updateGhost();
+      statusEl.textContent = 'idle';
+      return;
+    }
+
+    const reqId = Date.now();
+    lastRequestId = reqId;
+    controller = new AbortController();
+
+    // capture cursor position at request time
+    requestCursor = ta.selectionStart;
+
+    statusEl.textContent = 'loading…';
+    suggestion = "";
+    updateGhost();
+    preview.textContent = '';
+
+    try {
+      const res = await fetch('/suggest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, cursor: requestCursor }),
+        signal: controller.signal
+      });
+
+      if (!res.ok) {
+        statusEl.textContent = `error ${res.status}`;
+        return;
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let partial = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunkText = decoder.decode(value, { stream: true });
+        partial += chunkText;
+
+        // ignore if a newer request started
+        if (lastRequestId !== reqId) {
+          break;
+        }
+
+        // set suggestion based on what server streamed
+        const cleaned = cleanChunk(partial);
+        suggestion = cleaned;
+        updateGhost();
+        preview.textContent = cleaned.slice(0, 160);
+      }
+
+      if (lastRequestId === reqId) {
+        statusEl.textContent = 'ready';
+      }
+    } catch (err) {
+      if (err.name === 'AbortError') {
+        statusEl.textContent = 'aborted';
+      } else {
+        console.error(err);
+        statusEl.textContent = 'error';
+      }
+    } finally {
+      // clear controller only if not already aborted
+      if (controller && controller.signal.aborted === false) controller = null;
+    }
+  }
+
+  // Initialize sizes and ghost
+  ta.style.height = (ta.scrollHeight || 160) + 'px';
+  updateGhost();
+  ta.focus();
+
+})();
+</script>
+</body>
+</html>
